@@ -15,7 +15,8 @@
 
 
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
-    // Override point for customization after application launch.
+    // Keep the screen awake during the long Terminus/momentarius run.
+    application.idleTimerDisabled = YES;
     return YES;
 }
 
