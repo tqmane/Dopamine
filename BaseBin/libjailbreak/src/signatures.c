@@ -3,6 +3,9 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <stdbool.h>
+#include <string.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <choma/MachO.h>
 #include <choma/Fat.h>
 #include <choma/MemoryStream.h>
@@ -328,4 +331,221 @@ int trust_signatures(int pid, int fd, struct siginfo *sigInfos, uint32_t sigInfo
 	free(sigInfosToAttach);
 	free(cdhashes);
 	return r;
+}
+
+static int cs_read_exact_at(int fd, void *buf, size_t size, off_t offset)
+{
+	uint8_t *cursor = (uint8_t *)buf;
+	size_t done = 0;
+	while (done < size) {
+		ssize_t r = pread(fd, cursor + done, size - done, offset + done);
+		if (r <= 0) return -1;
+		done += (size_t)r;
+	}
+	return 0;
+}
+
+static uint32_t cs_rd_be32(const void *ptr)
+{
+	const uint8_t *b = (const uint8_t *)ptr;
+	return ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) | ((uint32_t)b[2] << 8) | (uint32_t)b[3];
+}
+
+static uint64_t cs_rd_be64(const void *ptr)
+{
+	const uint8_t *b = (const uint8_t *)ptr;
+	return ((uint64_t)cs_rd_be32(b) << 32) | cs_rd_be32(b + 4);
+}
+
+static uint32_t cs_rd_le32(const void *ptr)
+{
+	const uint8_t *b = (const uint8_t *)ptr;
+	return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+}
+
+static int cs_write_be32_at(int fd, uint32_t value, off_t offset)
+{
+	uint8_t b[4] = {
+		(uint8_t)(value >> 24),
+		(uint8_t)(value >> 16),
+		(uint8_t)(value >> 8),
+		(uint8_t)value,
+	};
+	return pwrite(fd, b, 4, offset) == 4 ? 0 : -1;
+}
+
+#define CS_FIX_SLICE_ERROR   -1
+#define CS_FIX_SLICE_NOCHANGE 0
+#define CS_FIX_SLICE_FIXED    1
+
+static int cs_fix_slice(int fd, off_t sliceOffset, uint64_t sliceSize)
+{
+	uint8_t header[32];
+	if (sliceSize < 32 || cs_read_exact_at(fd, header, sizeof(header), sliceOffset) != 0) return CS_FIX_SLICE_ERROR;
+	if (cs_rd_le32(header) != 0xfeedfacf) return CS_FIX_SLICE_NOCHANGE; // MH_MAGIC_64
+	uint32_t filetype = cs_rd_le32(header + 12);
+	if (filetype != 2 && filetype != 6) return CS_FIX_SLICE_NOCHANGE; // MH_EXECUTE or MH_DYLIB
+
+	uint32_t ncmds = cs_rd_le32(header + 16);
+	uint32_t sizeofcmds = cs_rd_le32(header + 20);
+	if (sizeofcmds > 0x100000 || (uint64_t)sizeofcmds + 32 > sliceSize) return CS_FIX_SLICE_ERROR;
+
+	uint8_t *loadCommands = malloc(sizeofcmds ? sizeofcmds : 1);
+	if (!loadCommands) return CS_FIX_SLICE_ERROR;
+	if (cs_read_exact_at(fd, loadCommands, sizeofcmds, sliceOffset + 32) != 0) {
+		free(loadCommands);
+		return CS_FIX_SLICE_ERROR;
+	}
+
+	uint32_t codeSigDataOff = 0;
+	uint32_t codeSigDataSize = 0;
+	uint32_t commandOffset = 0;
+	for (uint32_t i = 0; i < ncmds; i++) {
+		if (commandOffset > sizeofcmds || sizeofcmds - commandOffset < 8) {
+			free(loadCommands);
+			return CS_FIX_SLICE_ERROR;
+		}
+		uint32_t cmd = cs_rd_le32(loadCommands + commandOffset);
+		uint32_t cmdsize = cs_rd_le32(loadCommands + commandOffset + 4);
+		if (cmdsize < 8 || cmdsize > sizeofcmds - commandOffset) {
+			free(loadCommands);
+			return CS_FIX_SLICE_ERROR;
+		}
+		if (cmd == 0x1d && cmdsize >= 16) { // LC_CODE_SIGNATURE
+			codeSigDataOff = cs_rd_le32(loadCommands + commandOffset + 8);
+			codeSigDataSize = cs_rd_le32(loadCommands + commandOffset + 12);
+		}
+		commandOffset += cmdsize;
+	}
+	free(loadCommands);
+
+	if (codeSigDataOff == 0) return CS_FIX_SLICE_NOCHANGE;
+	if ((uint64_t)codeSigDataOff > sliceSize ||
+		(uint64_t)codeSigDataSize > sliceSize - codeSigDataOff ||
+		codeSigDataSize < 0xC || codeSigDataSize > 0x4000000) {
+		return CS_FIX_SLICE_ERROR;
+	}
+
+	uint8_t *signature = malloc(codeSigDataSize);
+	if (!signature) return CS_FIX_SLICE_ERROR;
+	if (cs_read_exact_at(fd, signature, codeSigDataSize, sliceOffset + codeSigDataOff) != 0) {
+		free(signature);
+		return CS_FIX_SLICE_ERROR;
+	}
+
+	int result = CS_FIX_SLICE_NOCHANGE;
+	if (cs_rd_be32(signature) == 0xfade0cc0) { // CSMAGIC_EMBEDDED_SIGNATURE
+		uint32_t length = cs_rd_be32(signature + 4);
+		uint32_t count = cs_rd_be32(signature + 8);
+		if (length > codeSigDataSize || (uint64_t)8 * count + 12 > length) {
+			free(signature);
+			return CS_FIX_SLICE_ERROR;
+		}
+
+		for (uint32_t i = 0; i < count; i++) {
+			uint32_t slotType = cs_rd_be32(signature + 12 + 8 * i);
+			uint32_t slotOffset = cs_rd_be32(signature + 16 + 8 * i);
+			if (slotType == 0x10000) { // CSSLOT_SIGNATURESLOT
+				if (slotOffset > length || length - slotOffset < 8) {
+					free(signature);
+					return CS_FIX_SLICE_ERROR;
+				}
+				if (cs_rd_be32(signature + slotOffset + 4) > 8) {
+					free(signature);
+					return result;
+				}
+			}
+			else if (slotType == 0 || (slotType >= 0x1000 && slotType <= 0x1004)) {
+				if (slotOffset > length || length - slotOffset < 0x34) {
+					free(signature);
+					return CS_FIX_SLICE_ERROR;
+				}
+				if (cs_rd_be32(signature + slotOffset) == 0xfade0c02 &&
+					cs_rd_be32(signature + slotOffset + 8) >= 0x20200 &&
+					cs_rd_be32(signature + slotOffset + 48) != 0) {
+					free(signature);
+					return result;
+				}
+			}
+		}
+
+		for (uint32_t i = 0; i < count; i++) {
+			uint32_t slotType = cs_rd_be32(signature + 12 + 8 * i);
+			uint32_t slotOffset = cs_rd_be32(signature + 16 + 8 * i);
+			if ((slotType == 0 || (slotType >= 0x1000 && slotType <= 0x1004)) &&
+				cs_rd_be32(signature + slotOffset) == 0xfade0c02) {
+				uint32_t flags = cs_rd_be32(signature + slotOffset + 12);
+				if ((flags & CS_ADHOC) == 0) {
+					flags |= CS_ADHOC;
+					if (cs_write_be32_at(fd, flags, sliceOffset + (off_t)codeSigDataOff + slotOffset + 12) != 0) {
+						result = CS_FIX_SLICE_ERROR;
+						break;
+					}
+					result = CS_FIX_SLICE_FIXED;
+				}
+			}
+		}
+	}
+
+	free(signature);
+	return result;
+}
+
+int csadhoc_fix_executable(const char *path)
+{
+	for (int pass = 0; pass < 2; pass++) {
+		int fd = open(path, pass == 0 ? O_RDONLY : O_RDWR);
+		if (fd < 0) return -1;
+
+		struct stat st;
+		if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 32) {
+			close(fd);
+			return pass == 0 ? 0 : -1;
+		}
+
+		uint8_t magicBytes[8];
+		if (cs_read_exact_at(fd, magicBytes, sizeof(magicBytes), 0) != 0) {
+			close(fd);
+			return -1;
+		}
+
+		uint32_t magic = cs_rd_be32(magicBytes);
+		int result = CS_FIX_SLICE_NOCHANGE;
+		if (magic == 0xcafebabe || magic == 0xcafebabf) {
+			uint32_t fatCount = cs_rd_be32(magicBytes + 4);
+			if (fatCount > 16) {
+				close(fd);
+				return -1;
+			}
+			size_t entrySize = magic == 0xcafebabe ? 20 : 32;
+			uint8_t entry[32];
+			for (uint32_t i = 0; i < fatCount; i++) {
+				if (cs_read_exact_at(fd, entry, entrySize, 8 + (off_t)i * entrySize) != 0) {
+					result = CS_FIX_SLICE_ERROR;
+					break;
+				}
+				uint64_t sliceOffset = magic == 0xcafebabe ? cs_rd_be32(entry + 8) : cs_rd_be64(entry + 8);
+				uint64_t sliceSize = magic == 0xcafebabe ? cs_rd_be32(entry + 12) : cs_rd_be64(entry + 16);
+				if (sliceOffset > (uint64_t)st.st_size || sliceSize > (uint64_t)st.st_size - sliceOffset) {
+					result = CS_FIX_SLICE_ERROR;
+					break;
+				}
+				int r = cs_fix_slice(fd, (off_t)sliceOffset, sliceSize);
+				if (r < 0) result = CS_FIX_SLICE_ERROR;
+				else if (r > 0) result = CS_FIX_SLICE_FIXED;
+			}
+		}
+		else {
+			result = cs_fix_slice(fd, 0, (uint64_t)st.st_size);
+		}
+
+		if (pass == 1 && result == CS_FIX_SLICE_FIXED) {
+			fsync(fd);
+		}
+		close(fd);
+
+		if (pass == 0 && result == CS_FIX_SLICE_NOCHANGE) return 0;
+		if (pass == 1) return result;
+	}
+	return -1;
 }

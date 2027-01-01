@@ -94,6 +94,7 @@ ifneq (,$(wildcard $(shell xcrun --sdk iphoneos --show-sdk-path)/usr/include/xpc
 endif
 
 basebin.tc: subprojects
+	python3 fix_adhoc_flags.py .build
 	trustcache create .build/basebin.tc .build
 	cp .build/basebin.tc basebin.tc
 

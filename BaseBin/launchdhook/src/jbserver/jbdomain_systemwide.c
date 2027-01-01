@@ -3,6 +3,8 @@
 #include <libjailbreak/info.h>
 #include <sandbox.h>
 #include <libproc.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <sys/proc_info.h>
 
 #include <libjailbreak/hookd.h>
@@ -117,6 +119,13 @@ int systemwide_trust_file(audit_token_t *processToken, int rfd, struct siginfo *
 		if (!strcmp(fsb.f_mntonname, "/") || !strcmp(fsb.f_mntonname, "/usr/lib")) {
 			close(fd);
 			return 0;
+		}
+	}
+
+	if (!siginfo && ksymbol(SPTMArgs) && gSystemInfo.jailbreakInfo.rootPath && gSystemInfo.jailbreakInfo.rootPath[0]) {
+		char path[PATH_MAX];
+		if (fcntl(fd, F_GETPATH, path) == 0 && string_has_prefix(path, gSystemInfo.jailbreakInfo.rootPath)) {
+			csadhoc_fix_executable(path);
 		}
 	}
 
