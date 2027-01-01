@@ -345,6 +345,19 @@ int IOSurface_map_withCacheMode(uint64_t pa, uint64_t size, void **uaddr, uint32
 				IOMemoryDescriptor_set_ranges(desc, kr);
 			}
 			if (log) iosurf_log("[IOSURF] s%d kalloc=0x%llx\n", strategy, kr);
+		} else if (strategy == 0) {
+			// Original libjailbreak route: hand the descriptor a fake ranges
+			// array in our address space translated to a kernel VA.
+			uint64_t *fakeRanges = malloc(2 * sizeof(uint64_t));
+			fakeRanges[0] = pa;
+			fakeRanges[1] = size;
+			uint64_t fakeRangesKVA = phystokv(vtophys(ttep_self(), (uint64_t)fakeRanges));
+			IOMemoryDescriptor_set_ranges(desc, fakeRangesKVA);
+			cleanups = realloc(cleanups, ++cleanupsCount * sizeof(struct IOSurface_toCleanup));
+			cleanups[cleanupsCount - 1].descriptor = desc;
+			cleanups[cleanupsCount - 1].origRanges = ranges;
+			cleanups[cleanupsCount - 1].fakeRangesUA = fakeRanges;
+			if (log) iosurf_log("[IOSURF] s%d fakeRanges=0x%llx kva=0x%llx\n", strategy, (uint64_t)fakeRanges, fakeRangesKVA);
 		} else {
 			// Patch the descriptor's ranges array in place.
 			if (iosurf_is_kaddr(ranges)) {
