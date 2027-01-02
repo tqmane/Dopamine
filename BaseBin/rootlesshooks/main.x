@@ -1,35 +1,28 @@
 #import <Foundation/Foundation.h>
 #import <mach-o/dyld.h>
+#include <string.h>
 
-NSString* safe_getExecutablePath()
+static const char *getProcessName(void)
 {
-	char executablePathC[PATH_MAX];
+	static char executablePathC[PATH_MAX];
 	uint32_t executablePathCSize = sizeof(executablePathC);
-	_NSGetExecutablePath(&executablePathC[0], &executablePathCSize);
-	return [NSString stringWithUTF8String:executablePathC];
-}
-
-NSString* getProcessName()
-{
-	return safe_getExecutablePath().lastPathComponent;
+	if (_NSGetExecutablePath(executablePathC, &executablePathCSize) != 0) return "";
+	const char *base = strrchr(executablePathC, '/');
+	return base ? base + 1 : executablePathC;
 }
 
 %ctor
 {
-	NSString *processName = getProcessName();
-	/*if ([processName isEqualToString:@"installd"]) {
-		extern void installdInit(void);
-		installdInit();
-	}
-	else*/ if ([processName isEqualToString:@"cfprefsd"]) {
+	const char *processName = getProcessName();
+	if (!strcmp(processName, "cfprefsd")) {
 		extern void cfprefsdInit(void);
 		cfprefsdInit();
 	}
-	else if ([processName isEqualToString:@"SpringBoard"]) {
+	else if (!strcmp(processName, "SpringBoard")) {
 		extern void springboardInit(void);
 		springboardInit();
 	}
-	else if ([processName isEqualToString:@"lsd"]) {
+	else if (!strcmp(processName, "lsd")) {
 		extern void lsdInit(void);
 		lsdInit();
 	}
