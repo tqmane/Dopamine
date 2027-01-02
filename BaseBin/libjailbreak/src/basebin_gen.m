@@ -113,6 +113,8 @@ int basebin_generate_internal(NSString *originUsrLibPath, NSString *basebinPath,
 
 	NSString *fakelibDyldPath        = [fakelibPath stringByAppendingPathComponent:@"dyld"];
 	NSString *fakelibSystemHookPath  = [fakelibPath stringByAppendingPathComponent:@"systemhook.dylib"];
+	NSString *fakelibJailbreakPath   = [fakelibPath stringByAppendingPathComponent:@"libjailbreak.dylib"];
+	NSString *fakelibChomaPath       = [fakelibPath stringByAppendingPathComponent:@"libchoma.dylib"];
 
 	NSString *dyldOrigPath           = [genPath stringByAppendingPathComponent:@"dyld.orig"];
 	NSString *dyldInflightPath       = [genPath stringByAppendingPathComponent:@"dyld.inflight"];
@@ -141,6 +143,12 @@ int basebin_generate_internal(NSString *originUsrLibPath, NSString *basebinPath,
 
 		// Symlink .fakelib/systemhook.dylib -> /var/jb/basebin/systemhook.dylib
 		[[NSFileManager defaultManager] createSymbolicLinkAtPath:fakelibSystemHookPath withDestinationPath:targetSystemhookPath error:nil];
+
+		// Make libjailbreak reachable through /usr/lib for Sileo's giveMeRoot helper
+		[[NSFileManager defaultManager] removeItemAtPath:fakelibJailbreakPath error:nil];
+		[[NSFileManager defaultManager] createSymbolicLinkAtPath:fakelibJailbreakPath withDestinationPath:[targetBasebinPath stringByAppendingPathComponent:@"libjailbreak.dylib"] error:nil];
+		[[NSFileManager defaultManager] removeItemAtPath:fakelibChomaPath error:nil];
+		[[NSFileManager defaultManager] createSymbolicLinkAtPath:fakelibChomaPath withDestinationPath:[targetBasebinPath stringByAppendingPathComponent:@"libchoma.dylib"] error:nil];
 
 		// Backup original dyld
 		carbonCopy(dyldPath, dyldOrigPath);

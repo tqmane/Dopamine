@@ -61,6 +61,13 @@ int dopamine_get_root(audit_token_t *processToken)
 	if (!proc) return -1;
 	uint64_t ucred = proc_ucred(proc);
 
+	if (ucred_content_is_hashed()) {
+		if (kread32(ucred + koffsetof(ucred, uid)) == 501) {
+			return proc_ucred_borrow(pid, proc, proc_ucred(proc_self()), NULL);
+		}
+		return 1;
+	}
+
 	if (kread32(ucred + koffsetof(ucred, uid)) == 501) {
 		kwrite32(ucred + koffsetof(ucred, uid), 0);
 		kwrite32(ucred + koffsetof(ucred, groups), 0);
@@ -87,6 +94,10 @@ int dopamine_drop_root(audit_token_t *processToken)
 	uint64_t proc = proc_find(pid);
 	if (!proc) return -1;
 	uint64_t ucred = proc_ucred(proc);
+
+	if (ucred_content_is_hashed()) {
+		return proc_ucred_return(pid, proc);
+	}
 
 	if (kread32(ucred + koffsetof(ucred, uid)) == 0) {
 		kwrite32(ucred + koffsetof(ucred, uid), 501);

@@ -162,6 +162,31 @@ bool superblob_is_adhoc_signed(const CS_SuperBlob *superblob)
 	return true;
 }
 
+// A process that never checked in still has its launchd message filter, if it
+// has one. On iOS 27 MessagesBlastDoorService is killed (guard exception,
+// MSG_FILTERED) the moment it sends the trust request below, and it sends one
+// for the first file dyld signs: the shared cache. Files under the sealed
+// system volume or the OS cryptex are in Apple's static trust cache already,
+// so asking the jailbreak server about them gains nothing. Skip the request
+// for those files when this process is not checked in.
+static bool path_has_prefix(const char *path, const char *prefix)
+{
+	while (*prefix) {
+		if (*path++ != *prefix++) return false;
+	}
+	return true;
+}
+
+static bool fd_is_apple_sealed_file(int fd)
+{
+	char path[PATH_MAX];
+	path[0] = '\0';
+	if ((int)msyscall_errno(0x5C, fd, F_GETPATH, path, 0, 0, 0, 0, 0, 0, 0) != 0) return false;
+	path[PATH_MAX - 1] = '\0';
+	return path_has_prefix(path, "/System/") ||
+	       path_has_prefix(path, "/private/preboot/Cryptexes/");
+}
+
 int HOOK(__fcntl)(int fd, int cmd, void *arg1, void *arg2, void *arg3, void *arg4, void *arg5, void *arg6, void *arg7, void *arg8)
 {
 	// Disable LV bypass if this process does not have a bootstrap port
@@ -178,6 +203,7 @@ int HOOK(__fcntl)(int fd, int cmd, void *arg1, void *arg2, void *arg3, void *arg
 			case F_ADDSIGS:
 			case F_ADDFILESIGS:
 			case F_ADDFILESIGS_RETURN: {
+				if (!jbinfo_is_checked_in() && fd_is_apple_sealed_file(fd)) break;
 				struct siginfo siginfo;
 				siginfo.source = (cmd == F_ADDSIGS) ? SIGNATURE_SOURCE_PROC : SIGNATURE_SOURCE_FILE;
 				if (arg1) {

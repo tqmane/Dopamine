@@ -12,9 +12,20 @@
 #import <libjailbreak/info.h>
 #import <libjailbreak/util.h>
 #import <libjailbreak/jbclient_xpc.h>
+#import <libjailbreak/signatures.h>
+#import <libjailbreak/trustcache.h>
+#import <libjailbreak/codesign.h>
 #import <sys/mount.h>
 #import <dlfcn.h>
+#import <fcntl.h>
+#import <unistd.h>
+#import <errno.h>
 #import <sys/stat.h>
+#import <sys/sysctl.h>
+#import <signal.h>
+#import <pwd.h>
+#import <grp.h>
+#import <stddef.h>
 #import "NSString+Version.h"
 
 #define LIBKRW_DOPAMINE_BUNDLED_VERSION @"2.0.3"
@@ -43,6 +54,247 @@ struct hfs_mount_args {
 };
 
 NSString *const bootstrapErrorDomain = @"BootstrapErrorDomain";
+
+static NSError *bootstrapErrorWithDescription(NSString *description)
+{
+    return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedFinalising userInfo:@{NSLocalizedDescriptionKey : description}];
+}
+
+static int set_sileo_file_permissions(const char *path, mode_t mode)
+{
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -1;
+
+    struct stat st;
+    int r = fstat(fd, &st);
+    if (r == 0 && (st.st_mode & S_IFMT) != S_IFREG) {
+        errno = EINVAL;
+        r = -1;
+    }
+    if (r == 0) r = fchown(fd, 0, 0);
+    if (r == 0) r = fchmod(fd, mode);
+    if (r == 0) r = fstat(fd, &st);
+    if (r == 0 && (st.st_uid != 0 || st.st_gid != 0 || (st.st_mode & 07777) != mode)) {
+        errno = EPERM;
+        r = -1;
+    }
+    int savedErrno = errno;
+    close(fd);
+    errno = savedErrno;
+    return r;
+}
+
+static int sileo_binary_state(const char *path)
+{
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return 0;
+
+    static const off_t offsets[2] = {0x9ea4, 0x170110};
+    static const uint32_t stockInstructions[2] = {0x940b7b66, 0x9405e2cb};
+    static const uint32_t patchedInstructions[2] = {0x52800000, 0x52800000};
+
+    uint32_t magic = 0;
+    struct stat st;
+    BOOL valid = fstat(fd, &st) == 0 &&
+        (st.st_mode & S_IFMT) == S_IFREG &&
+        st.st_size >= 1507608 &&
+        pread(fd, &magic, sizeof(magic), 0) == sizeof(magic) &&
+        magic == 0xfeedfacf;
+    BOOL isStock = valid;
+    BOOL isPatched = valid;
+    for (int i = 0; valid && i < 2; i++) {
+        uint32_t instruction = 0;
+        if (pread(fd, &instruction, sizeof(instruction), offsets[i]) != sizeof(instruction)) {
+            isStock = NO;
+            isPatched = NO;
+            break;
+        }
+        if (instruction != stockInstructions[i]) isStock = NO;
+        if (instruction != patchedInstructions[i]) isPatched = NO;
+    }
+    close(fd);
+    if (isPatched) return 2;
+    if (isStock) return 1;
+    return 0;
+}
+
+static void trust_sileo_log(NSString *line)
+{
+    NSArray<NSString *> *paths = @[
+        [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/trust_sileo.txt"],
+        JBROOT_PATH(@"/basebin/trust_sileo.txt"),
+    ];
+    for (NSString *logPath in paths) {
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:logPath];
+        if (!fh) {
+            [[NSFileManager defaultManager] createFileAtPath:logPath contents:nil attributes:nil];
+            fh = [NSFileHandle fileHandleForWritingAtPath:logPath];
+        }
+        if (!fh) continue;
+        [fh seekToEndOfFile];
+        [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+        [fh closeFile];
+    }
+}
+
+static NSDictionary *sileo_entitlements_for_path(NSString *path)
+{
+    NSString *resourceName = nil;
+    if ([path hasSuffix:@"/Applications/Sileo.app/Sileo"]) {
+        resourceName = @"sileo-entitlements.plist";
+    }
+    else if ([path hasSuffix:@"/Applications/Sileo.app/giveMeRoot"]) {
+        resourceName = @"giveMeRoot-entitlements.plist";
+    }
+    if (!resourceName) return nil;
+
+    NSString *entitlementsPath = [[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:resourceName];
+    NSDictionary *entitlements = [NSDictionary dictionaryWithContentsOfFile:entitlementsPath];
+    if (![entitlements isKindOfClass:[NSDictionary class]]) {
+        trust_sileo_log([NSString stringWithFormat:@"missing entitlements %@ for %@\n", resourceName, path]);
+        return nil;
+    }
+    return entitlements;
+}
+
+static NSError *trust_sileo_file(NSString *path, NSString *failureDescription, NSString *invalidDescription)
+{
+    // zsign re-signs bundled Mach-Os with a CMS blob but leaves both the TeamID
+    // and CS_ADHOC unset; TXM kills such binaries with a codesigning failure
+    // unless they are in a trustcache that TXM consults. Re-sign the file
+    // ad-hoc with SecCodeSigner (the same way the fake dyld is signed), then
+    // add the resulting cdhash to the trustcache as well.
+    // Sileo.app validates that the main executable's code signing identifier
+    // matches CFBundleIdentifier (org.coolstar.SileoStore); without this TXM
+    // kills the app with SIGKILL - CODESIGNING when launchd spawns it.
+    // zsign also re-signs bundled Mach-Os with the app's entitlements, so pass
+    // Sileo's own entitlements explicitly instead of preserving what is on disk.
+    NSString *resignIdentifier = nil;
+    NSDictionary *entitlements = nil;
+    if ([path hasSuffix:@"/Applications/Sileo.app/Sileo"]) {
+        resignIdentifier = @"org.coolstar.SileoStore";
+        entitlements = sileo_entitlements_for_path(path);
+        if (!entitlements) {
+            return bootstrapErrorWithDescription(@"Missing bundled Sileo entitlements");
+        }
+    }
+    else if ([path hasSuffix:@"/Applications/Sileo.app/giveMeRoot"]) {
+        entitlements = sileo_entitlements_for_path(path);
+        if (!entitlements) {
+            return bootstrapErrorWithDescription(@"Missing bundled Sileo root helper entitlements");
+        }
+    }
+    int resignResult = resign_file_with_entitlements(path, resignIdentifier, entitlements, YES);
+    int csadhocResult = csadhoc_fix_executable(path.fileSystemRepresentation);
+
+    cdhash_t *cdhashes = NULL;
+    uint32_t cdhashCount = 0;
+    file_collect_untrusted_cdhashes_by_path(path.fileSystemRepresentation, &cdhashes, &cdhashCount);
+    if (cdhashCount > 1 || (cdhashCount == 1 && cdhashes == NULL)) {
+        trust_sileo_log([NSString stringWithFormat:@"path=%@ resign=%d csadhoc=%d count=%u invalid\n", path, resignResult, csadhocResult, cdhashCount]);
+        free(cdhashes);
+        return bootstrapErrorWithDescription(invalidDescription);
+    }
+    int r = 0;
+    if (cdhashCount == 1) {
+        r = jb_trustcache_add_cdhashes(cdhashes, 1);
+    }
+    trust_sileo_log([NSString stringWithFormat:@"path=%@ resign=%d csadhoc=%d count=%u r=%d\n", path, resignResult, csadhocResult, cdhashCount, r]);
+    free(cdhashes);
+    if (r != 0) {
+        return bootstrapErrorWithDescription([NSString stringWithFormat:@"%@: %d", failureDescription, r]);
+    }
+    return nil;
+}
+
+typedef struct {
+    int (*open_v2)(const char *filename, void **db, int flags, const char *vfs);
+    int (*exec)(void *db, const char *sql, int (*callback)(void *, int, char **, char **), void *arg, char **errmsg);
+    const char *(*errmsg)(void *db);
+    int (*close)(void *db);
+    void (*free)(void *ptr);
+    int (*total_changes)(void *db);
+} wlan_sqlite_funcs;
+
+static BOOL update_wlan_db(NSString *dbPath, NSSet<NSString *> *bundleIDs, wlan_sqlite_funcs *funcs, int busyTimeoutMs, int maxRetries, BOOL *changedOut, NSString **errorOut)
+{
+    void *db = NULL;
+    if (funcs->open_v2(dbPath.fileSystemRepresentation, &db, 6, NULL) == 0 && db != NULL) {
+        NSString *pragma = [NSString stringWithFormat:@"PRAGMA busy_timeout=%d;", busyTimeoutMs];
+        funcs->exec(db, pragma.UTF8String, NULL, NULL, NULL);
+        BOOL ok = YES;
+        NSString *lastError = @"CellularUsage.db WLAN permission update failed";
+        for (int i = 0; i < maxRetries && ok; i++) {
+            ok = YES;
+            for (NSString *bundleID in bundleIDs) {
+                NSString *escaped = [bundleID stringByReplacingOccurrencesOfString:@"'" withString:@"''"];
+                NSString *sql = [NSString stringWithFormat:@"UPDATE bundle_info SET flags=1 WHERE bundle_id='%@' AND flags=48;INSERT INTO bundle_info(bundle_id, flags) SELECT '%@', 1 WHERE NOT EXISTS (SELECT 1 FROM bundle_info WHERE bundle_id='%@');", escaped, escaped, escaped];
+                char *sqlError = NULL;
+                if (funcs->exec(db, sql.UTF8String, NULL, NULL, &sqlError) != 0) {
+                    ok = NO;
+                    if (sqlError != NULL) {
+                        lastError = [NSString stringWithFormat:@"CellularUsage.db WLAN update failed: %s", sqlError];
+                    }
+                    if (sqlError != NULL && funcs->free != NULL) funcs->free(sqlError);
+                    break;
+                }
+            }
+            if (!ok) usleep(200000);
+        }
+        funcs->exec(db, "PRAGMA wal_checkpoint(TRUNCATE);", NULL, NULL, NULL);
+        if (changedOut != NULL) {
+            *changedOut = funcs->total_changes != NULL && funcs->total_changes(db) > 0;
+        }
+        funcs->close(db);
+        if (!ok && errorOut != NULL) *errorOut = lastError;
+        return ok;
+    } else {
+        if (errorOut != NULL) {
+            if (db != NULL && funcs->errmsg != NULL) {
+                *errorOut = [NSString stringWithFormat:@"Could not open %@: %s", dbPath, funcs->errmsg(db)];
+            } else {
+                *errorOut = [NSString stringWithFormat:@"Could not open %@: open failed", dbPath];
+            }
+        }
+        if (db != NULL && funcs->close != NULL) funcs->close(db);
+        return NO;
+    }
+}
+
+static void fix_wlan_db_ownership(NSString *path)
+{
+    struct passwd *pw = getpwnam("_wireless");
+    struct group *gr = getgrnam("_wireless");
+    if (pw != NULL && gr != NULL) {
+        chown(path.fileSystemRepresentation, pw->pw_uid, gr->gr_gid);
+    }
+    chmod(path.fileSystemRepresentation, 0644);
+}
+
+static void restart_network_policy_daemons(void)
+{
+    static const char *names[3] = {"CommCenter", "CommCenterMobileHelper", "nehelper"};
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
+    size_t size = 0;
+    if (sysctl(mib, 4, NULL, &size, NULL, 0) != 0 || size == 0) return;
+    uint8_t *buffer = malloc(size);
+    if (buffer == NULL) return;
+    if (sysctl(mib, 4, buffer, &size, NULL, 0) == 0) {
+        size_t count = size / sizeof(struct kinfo_proc);
+        struct kinfo_proc *procs = (struct kinfo_proc *)buffer;
+        for (size_t i = 0; i < count; i++) {
+            const char *comm = procs[i].kp_proc.p_comm;
+            for (int j = 0; j < 3; j++) {
+                if (strncmp(comm, names[j], 17) == 0) {
+                    kill(procs[i].kp_proc.p_pid, SIGTERM);
+                    break;
+                }
+            }
+        }
+    }
+    free(buffer);
+    usleep(500000);
+}
 
 @implementation DOBootstrapper
 
@@ -428,7 +680,10 @@ NSString *const bootstrapErrorDomain = @"BootstrapErrorDomain";
     };
     
     
-    BOOL needsBootstrap = ![[NSFileManager defaultManager] fileExistsAtPath:installedPath];
+    BOOL bootstrapLayoutValid = [[NSFileManager defaultManager] fileExistsAtPath:JBROOT_PATH(@"/usr/bin/dpkg")] &&
+        ![[NSFileManager defaultManager] fileExistsAtPath:JBROOT_PATH(@"/.jbroot")] &&
+        ![[NSFileManager defaultManager] fileExistsAtPath:JBROOT_PATH(@"/var/jb")];
+    BOOL needsBootstrap = ![[NSFileManager defaultManager] fileExistsAtPath:installedPath] || !bootstrapLayoutValid;
     if (needsBootstrap) {
         // First, wipe any existing content that's not basebin
         for (NSURL *subItemURL in [[NSFileManager defaultManager] contentsOfDirectoryAtURL:[NSURL fileURLWithPath:JBROOT_PATH(@"/")] includingPropertiesForKeys:nil options:0 error:nil]) {
@@ -506,6 +761,233 @@ NSString *const bootstrapErrorDomain = @"BootstrapErrorDomain";
     return nil;
 }
 
+- (NSError *)grantNetworkPermissionToJailbreakApps
+{
+    NSString *dbPath = @"/var/wireless/Library/Databases/CellularUsage.db";
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    if (![fileManager fileExistsAtPath:dbPath]) return nil;
+
+    NSMutableSet<NSString *> *bundleIDs = [NSMutableSet setWithObject:@"org.coolstar.SileoStore"];
+    NSString *applicationsPath = JBROOT_PATH(@"/Applications");
+    NSArray *applications = [fileManager contentsOfDirectoryAtPath:applicationsPath error:nil];
+    for (NSString *applicationName in applications) {
+        if (![applicationName hasSuffix:@".app"]) continue;
+        NSString *infoPath = [applicationsPath stringByAppendingPathComponent:applicationName];
+        infoPath = [infoPath stringByAppendingPathComponent:@"Info.plist"];
+        NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:infoPath];
+        id bundleID = info[@"CFBundleIdentifier"];
+        if ([bundleID isKindOfClass:[NSString class]] && [bundleID length] != 0) {
+            [bundleIDs addObject:bundleID];
+        }
+    }
+
+    void *sqliteHandle = dlopen("/usr/lib/libsqlite3.dylib", RTLD_LAZY);
+    if (sqliteHandle == NULL) {
+        return bootstrapErrorWithDescription(@"libsqlite3 unavailable for WLAN permission grant");
+    }
+    wlan_sqlite_funcs funcs = {0};
+    funcs.open_v2 = dlsym(sqliteHandle, "sqlite3_open_v2");
+    funcs.exec = dlsym(sqliteHandle, "sqlite3_exec");
+    funcs.errmsg = dlsym(sqliteHandle, "sqlite3_errmsg");
+    funcs.close = dlsym(sqliteHandle, "sqlite3_close");
+    funcs.free = dlsym(sqliteHandle, "sqlite3_free");
+    funcs.total_changes = dlsym(sqliteHandle, "sqlite3_total_changes");
+    if (!funcs.open_v2 || !funcs.exec || !funcs.close) {
+        dlclose(sqliteHandle);
+        return bootstrapErrorWithDescription(@"libsqlite3 unavailable for WLAN permission grant");
+    }
+
+    BOOL updated = NO;
+    BOOL changed = NO;
+    BOOL replaced = NO;
+    NSString *errorDescription = nil;
+    updated = update_wlan_db(dbPath, bundleIDs, &funcs, 3000, 2, &changed, &errorDescription);
+    if (!updated) {
+        NSString *tempPath = [dbPath stringByAppendingString:@".dopamine-tmp"];
+        [fileManager removeItemAtPath:tempPath error:nil];
+        NSError *copyError = nil;
+        if ([fileManager copyItemAtPath:dbPath toPath:tempPath error:&copyError]) {
+            BOOL tempChanged = NO;
+            BOOL tempUpdated = update_wlan_db(tempPath, bundleIDs, &funcs, 5000, 2, &tempChanged, &errorDescription);
+            if (tempUpdated) {
+                fix_wlan_db_ownership(tempPath);
+                if (rename(tempPath.fileSystemRepresentation, dbPath.fileSystemRepresentation) == 0) {
+                    updated = YES;
+                    changed = YES;
+                    replaced = YES;
+                } else {
+                    errorDescription = [NSString stringWithFormat:@"Could not replace CellularUsage.db: %s", strerror(errno)];
+                }
+            }
+        } else {
+            errorDescription = [NSString stringWithFormat:@"Could not copy CellularUsage.db: %@", copyError.localizedDescription];
+        }
+        [fileManager removeItemAtPath:tempPath error:nil];
+    }
+    dlclose(sqliteHandle);
+
+    if (!updated) {
+        return bootstrapErrorWithDescription(errorDescription ?: @"CellularUsage.db WLAN permission update failed");
+    }
+
+    fix_wlan_db_ownership(dbPath);
+    struct passwd *pw = getpwnam("_wireless");
+    struct group *gr = getgrnam("_wireless");
+    static const char *suffixes[3] = {"-wal", "-shm", "-journal"};
+    for (int i = 0; i < 3; i++) {
+        NSString *sidecarPath = [dbPath stringByAppendingString:[NSString stringWithUTF8String:suffixes[i]]];
+        if (changed) {
+            unlink(sidecarPath.fileSystemRepresentation);
+        } else if (pw != NULL && gr != NULL) {
+            chown(sidecarPath.fileSystemRepresentation, pw->pw_uid, gr->gr_gid);
+        }
+    }
+    (void)replaced;
+    if (changed) restart_network_policy_daemons();
+    return nil;
+}
+
+- (NSError *)repairSileoRootHelper
+{
+    NSString *installedVersion = [self installedVersionForPackageWithIdentifier:@"org.coolstar.sileo"];
+    trust_sileo_log([NSString stringWithFormat:@"roothelper version=%@\n", installedVersion]);
+    if (![installedVersion isEqualToString:@"2.5.1"]) return nil;
+
+    NSString *helperPath = JBROOT_PATH(@"/Applications/Sileo.app/giveMeRoot");
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    if (![fileManager fileExistsAtPath:helperPath]) return nil;
+
+    NSString *fixedPath = [[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:@"giveMeRoot-sileo-fixed.bin"];
+    if (![fileManager contentsEqualAtPath:helperPath andPath:fixedPath]) {
+        NSString *tempPath = [helperPath stringByAppendingFormat:@".dopamine-%d", getpid()];
+        [fileManager removeItemAtPath:tempPath error:nil];
+        NSError *copyError = nil;
+        if (![fileManager copyItemAtPath:fixedPath toPath:tempPath error:&copyError]) {
+            [fileManager removeItemAtPath:tempPath error:nil];
+            return copyError;
+        }
+        if (set_sileo_file_permissions(tempPath.fileSystemRepresentation, 04755) != 0) {
+            int savedErrno = errno;
+            [fileManager removeItemAtPath:tempPath error:nil];
+            return [NSError errorWithDomain:NSPOSIXErrorDomain code:savedErrno userInfo:@{NSLocalizedDescriptionKey : @"Failed preparing Sileo root helper permissions"}];
+        }
+        if (rename(tempPath.fileSystemRepresentation, helperPath.fileSystemRepresentation) != 0) {
+            int savedErrno = errno;
+            [fileManager removeItemAtPath:tempPath error:nil];
+            return bootstrapErrorWithDescription([NSString stringWithFormat:@"Failed replacing Sileo root helper: %s", strerror(savedErrno)]);
+        }
+    }
+
+    if (set_sileo_file_permissions(helperPath.fileSystemRepresentation, 04755) != 0) {
+        int savedErrno = errno;
+        return [NSError errorWithDomain:NSPOSIXErrorDomain code:savedErrno userInfo:@{NSLocalizedDescriptionKey : @"Failed setting Sileo root helper permissions"}];
+    }
+
+    NSError *trustError = trust_sileo_file(helperPath, @"Failed trusting Sileo root helper", @"Invalid Sileo root helper signature");
+    // Re-signing can replace the file and drop the setuid bit; restore it.
+    if (set_sileo_file_permissions(helperPath.fileSystemRepresentation, 04755) != 0) {
+        int savedErrno = errno;
+        return [NSError errorWithDomain:NSPOSIXErrorDomain code:savedErrno userInfo:@{NSLocalizedDescriptionKey : @"Failed restoring Sileo root helper permissions"}];
+    }
+    return trustError;
+}
+
+- (NSError *)repairSileoExecutable
+{
+    NSString *installedVersion = [self installedVersionForPackageWithIdentifier:@"org.coolstar.sileo"];
+    trust_sileo_log([NSString stringWithFormat:@"exec version=%@\n", installedVersion]);
+    if (![installedVersion isEqualToString:@"2.5.1"]) return nil;
+
+    NSString *executablePath = JBROOT_PATH(@"/Applications/Sileo.app/Sileo");
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    if (![fileManager fileExistsAtPath:executablePath]) {
+        trust_sileo_log(@"exec missing\n");
+        return nil;
+    }
+
+    NSString *fixedPath = [[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:@"sileo-persona-fixed.bin"];
+    int binaryState = sileo_binary_state(executablePath.fileSystemRepresentation);
+    trust_sileo_log([NSString stringWithFormat:@"exec state=%d\n", binaryState]);
+    if (binaryState == 0) {
+        [[DOUIManager sharedInstance] sendLog:@"Skipping unsupported Sileo executable (not Sileo 2.5.1 arm64?)" debug:NO];
+        return nil;
+    }
+
+    if (![fileManager contentsEqualAtPath:executablePath andPath:fixedPath]) {
+        if (sileo_binary_state(fixedPath.fileSystemRepresentation) != 2) {
+            return bootstrapErrorWithDescription(@"Invalid bundled Sileo executable");
+        }
+        NSString *tempPath = [executablePath stringByAppendingFormat:@".dopamine-%d", getpid()];
+        [fileManager removeItemAtPath:tempPath error:nil];
+        NSError *copyError = nil;
+        if (![fileManager copyItemAtPath:fixedPath toPath:tempPath error:&copyError]) {
+            [fileManager removeItemAtPath:tempPath error:nil];
+            return copyError;
+        }
+        if (set_sileo_file_permissions(tempPath.fileSystemRepresentation, 0755) != 0) {
+            int savedErrno = errno;
+            [fileManager removeItemAtPath:tempPath error:nil];
+            return [NSError errorWithDomain:NSPOSIXErrorDomain code:savedErrno userInfo:@{NSLocalizedDescriptionKey : @"Failed preparing Sileo executable permissions"}];
+        }
+        if (rename(tempPath.fileSystemRepresentation, executablePath.fileSystemRepresentation) != 0) {
+            int savedErrno = errno;
+            [fileManager removeItemAtPath:tempPath error:nil];
+            return bootstrapErrorWithDescription([NSString stringWithFormat:@"Failed replacing Sileo executable: %s", strerror(savedErrno)]);
+        }
+        [[DOUIManager sharedInstance] sendLog:@"Sileo network permission repaired" debug:YES];
+    }
+
+    if (set_sileo_file_permissions(executablePath.fileSystemRepresentation, 0755) != 0) {
+        int savedErrno = errno;
+        return [NSError errorWithDomain:NSPOSIXErrorDomain code:savedErrno userInfo:@{NSLocalizedDescriptionKey : @"Failed setting Sileo executable permissions"}];
+    }
+
+    NSError *trustError = trust_sileo_file(executablePath, @"Failed trusting Sileo executable", @"Invalid Sileo executable signature");
+    // Re-signing can replace the file and drop its permissions; restore them.
+    if (set_sileo_file_permissions(executablePath.fileSystemRepresentation, 0755) != 0) {
+        int savedErrno = errno;
+        return [NSError errorWithDomain:NSPOSIXErrorDomain code:savedErrno userInfo:@{NSLocalizedDescriptionKey : @"Failed restoring Sileo executable permissions"}];
+    }
+    return trustError;
+}
+
+- (NSError *)prepareSileoPackageLists
+{
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    NSString *directoryPath = JBROOT_PATH(@"/var/lib/apt/sileolists");
+    NSDictionary *ownershipAttributes = @{
+        NSFileOwnerAccountID : @501,
+        NSFileGroupOwnerAccountID : @501,
+    };
+    NSDictionary *directoryAttributes = @{
+        NSFileOwnerAccountID : @501,
+        NSFileGroupOwnerAccountID : @501,
+        NSFilePosixPermissions : @0755,
+    };
+    NSError *error = nil;
+    if (![fileManager createDirectoryAtPath:directoryPath withIntermediateDirectories:YES attributes:ownershipAttributes error:&error] ||
+        ![fileManager setAttributes:directoryAttributes ofItemAtPath:directoryPath error:&error]) {
+        return bootstrapErrorWithDescription([NSString stringWithFormat:@"Failed preparing Sileo package lists: %@", error.localizedDescription]);
+    }
+    NSArray *contents = [fileManager contentsOfDirectoryAtPath:directoryPath error:&error];
+    if (!contents) {
+        return bootstrapErrorWithDescription([NSString stringWithFormat:@"Failed preparing Sileo package lists: %@", error.localizedDescription]);
+    }
+    for (NSString *name in contents) {
+        NSString *itemPath = [directoryPath stringByAppendingPathComponent:name];
+        NSDictionary *attributes = [fileManager attributesOfItemAtPath:itemPath error:&error];
+        if (!attributes) {
+            return bootstrapErrorWithDescription([NSString stringWithFormat:@"Failed preparing Sileo package lists: %@", error.localizedDescription]);
+        }
+        if ([attributes[NSFileType] isEqualToString:NSFileTypeRegular]) {
+            if (![fileManager setAttributes:ownershipAttributes ofItemAtPath:itemPath error:&error]) {
+                return bootstrapErrorWithDescription([NSString stringWithFormat:@"Failed preparing Sileo package lists: %@", error.localizedDescription]);
+            }
+        }
+    }
+    return nil;
+}
+
 - (NSError *)installPackageManagers
 {
     NSArray *enabledPackageManagers = [[DOUIManager sharedInstance] enabledPackageManagers];
@@ -517,7 +999,15 @@ NSString *const bootstrapErrorDomain = @"BootstrapErrorDomain";
             return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedFinalising userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Failed to install %@: %d\n", name, r]}];
         }
     }
-    return nil;
+    NSError *repairError = [self repairSileoRootHelper];
+    if (repairError) return repairError;
+    repairError = [self repairSileoExecutable];
+    if (repairError) return repairError;
+    NSError *wlanError = [self grantNetworkPermissionToJailbreakApps];
+    if (wlanError) {
+        NSLog(@"WLAN permission grant failed: %@", wlanError);
+    }
+    return [self prepareSileoPackageLists];
 }
 
 - (BOOL)shouldInstallPackage:(NSString *)identifier
@@ -544,7 +1034,23 @@ NSString *const bootstrapErrorDomain = @"BootstrapErrorDomain";
         NSError *error = [self installPackageManagers];
         if (error) return error;
     }
-    
+
+    NSError *repairError = [self repairSileoRootHelper];
+    if (repairError) return repairError;
+    repairError = [self repairSileoExecutable];
+    if (repairError) return repairError;
+
+    if (![self installedVersionForPackageWithIdentifier:@"dhinakg-keyring"]) {
+        NSString *keyringPath = [[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:@"dhinakg-keyring.deb"];
+        int r = [self installPackage:keyringPath];
+        if (r != 0) {
+            return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedFinalising userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Failed to install ElleKit keyring: %d", r]}];
+        }
+    }
+
+    repairError = [self prepareSileoPackageLists];
+    if (repairError) return repairError;
+
     BOOL shouldInstallLibroot = [self shouldInstallPackage:@"libroot-dopamine"];
     BOOL shouldInstallLibkrw = [self shouldInstallPackage:@"libkrw0-dopamine"];
     BOOL shouldInstallBasebinLink = [self shouldInstallPackage:@"dopamine-basebin-link"];
@@ -594,6 +1100,12 @@ NSString *const bootstrapErrorDomain = @"BootstrapErrorDomain";
             int r = [self installPackage:basebinLinkPath];
             if (r != 0) return [NSError errorWithDomain:bootstrapErrorDomain code:BootstrapErrorCodeFailedFinalising userInfo:@{NSLocalizedDescriptionKey : [NSString stringWithFormat:@"Failed to install basebin link: %d\n", r]}];
         }
+    }
+
+    NSError *wlanError = [self grantNetworkPermissionToJailbreakApps];
+    if (wlanError) {
+        NSLog(@"WLAN permission grant failed: %@", wlanError);
+        [[DOUIManager sharedInstance] sendLog:@"WLAN permission grant failed" debug:YES];
     }
 
     return nil;

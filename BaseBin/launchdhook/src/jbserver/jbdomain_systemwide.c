@@ -491,6 +491,24 @@ static int systemwide_cs_revalidate(audit_token_t *callerToken)
 	return -1;
 }
 
+static int systemwide_fix_setuid_now(audit_token_t *callerToken, int64_t requestedPid)
+{
+	pid_t pid = audit_token_to_pid(*callerToken);
+	if (requestedPid != pid) return -1;
+
+	char path[4*MAXPATHLEN];
+	if (proc_pidpath(pid, path, sizeof(path)) <= 0) return -1;
+	char expectedPath[4*MAXPATHLEN];
+	snprintf(expectedPath, sizeof(expectedPath), "%s", JBROOT_PATH("/Applications/Sileo.app/giveMeRoot"));
+	if (strcmp(path, expectedPath) != 0) return -1;
+
+	uint64_t proc = proc_find(pid);
+	if (!proc) return -1;
+	int r = proc_ucred_borrow(pid, proc, proc_ucred(proc_self()), NULL);
+	proc_rele(proc);
+	return r;
+}
+
 static int systemwide_persona_fix(audit_token_t *callerToken, int childPid, uid_t overwriteUid, gid_t overwriteGid)
 {
 	bool hasPersonaMgmtEntitlement = false;
@@ -620,6 +638,14 @@ struct jbserver_domain gSystemwideDomain = {
 				{ .name = "child-pid", .type = JBS_TYPE_UINT64, .out = false },
 				{ .name = "overwrite-uid", .type = JBS_TYPE_UINT64, .out = false },
 				{ .name = "overwrite-gid", .type = JBS_TYPE_UINT64, .out = false },
+			},
+		},
+		// JBS_SYSTEMWIDE_FIX_SETUID_NOW
+		{
+			.handler = systemwide_fix_setuid_now,
+			.args = (jbserver_arg[]) {
+				{ .name = "caller-token", .type = JBS_TYPE_CALLER_TOKEN, .out = false },
+				{ .name = "pid", .type = JBS_TYPE_UINT64, .out = false },
 			},
 		},
 		{ 0 },

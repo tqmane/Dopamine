@@ -90,15 +90,25 @@ bool code_signature_calculate_adhoc_cdhash(CS_SuperBlob *superblob, cdhash_t cdh
 
 bool macho_parse_code_signature(MachO *macho, cdhash_t cdhashOut)
 {
-	bool isAdhocSigned = false;
+	bool parsed = false;
 
 	CS_SuperBlob *superblob = macho_read_code_signature(macho);
 	if (superblob) {
-		isAdhocSigned = code_signature_calculate_adhoc_cdhash(superblob, cdhashOut);
+		// Collect the cdhash for every signed slice, not only ad-hoc ones:
+		// dev/CMS-signed binaries under the jailbreak root (e.g. the patched
+		// Sileo executable) are not in any trustcache either, and need their
+		// cdhash added before they can be exec'd on SPTM/TXM devices.
+		CS_DecodedSuperBlob *decodedSuperblob = csd_superblob_decode(superblob);
+		if (decodedSuperblob) {
+			if (csd_superblob_calculate_best_cdhash(decodedSuperblob, cdhashOut, NULL) == 0) {
+				parsed = true;
+			}
+			csd_superblob_free(decodedSuperblob);
+		}
 		free(superblob);
 	}
 
-	return isAdhocSigned;
+	return parsed;
 }
 
 void fat_collect_untrusted_cdhashes(Fat *fat, cdhash_t **cdhashesOut, uint32_t *cdhashCountOut)
@@ -450,10 +460,10 @@ static int cs_fix_slice(int fd, off_t sliceOffset, uint64_t sliceSize)
 					free(signature);
 					return CS_FIX_SLICE_ERROR;
 				}
-				if (cs_rd_be32(signature + slotOffset + 4) > 8) {
-					free(signature);
-					return result;
-				}
+				// NOTE: do not skip CMS-signed binaries here. zsign re-signs
+				// bundled Mach-Os with a CMS blob but leaves both the TeamID
+				// and CS_ADHOC unset; TXM still requires CS_ADHOC unless a
+				// TeamID is present (checked per CodeDirectory below).
 			}
 			else if (slotType == 0 || (slotType >= 0x1000 && slotType <= 0x1004)) {
 				if (slotOffset > length || length - slotOffset < 0x34) {

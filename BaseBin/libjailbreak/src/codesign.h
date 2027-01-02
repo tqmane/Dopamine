@@ -64,6 +64,7 @@ int csops_audittoken(pid_t pid, unsigned int ops, void * useraddr, size_t usersi
 #ifdef __OBJC__
 #import <Foundation/Foundation.h>
 int resign_file(NSString *filePath, NSString *identifier, bool preserveMetadata);
+int resign_file_with_entitlements(NSString *filePath, NSString *identifier, NSDictionary *entitlements, bool preserveMetadata);
 #endif
 
 #endif

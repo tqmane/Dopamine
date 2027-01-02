@@ -8,7 +8,16 @@
 
 static bool root_domain_allowed(audit_token_t clientToken)
 {
-	return (audit_token_to_euid(clientToken) == 0);
+	if (audit_token_to_euid(clientToken) == 0) return true;
+
+	// A process running on a borrowed credential has uid 0 in the kernel
+	// while its audit token still carries the credential from launch time.
+	uint64_t proc = proc_find(audit_token_to_pid(clientToken));
+	if (!proc) return false;
+	uint64_t ucred = proc_ucred(proc);
+	bool allowed = ucred && kread32(ucred + koffsetof(ucred, uid)) == 0;
+	proc_rele(proc);
+	return allowed;
 }
 
 static int root_get_physrw(audit_token_t *clientToken, bool singlePTE, uint64_t *singlePTEAsidPtr)
@@ -26,6 +35,9 @@ static int root_get_sysinfo(xpc_object_t *sysInfoOut)
 	return boomerang_get_sysinfo(sysInfoOut);
 }
 
+#define UCRED_BORROW_RESTORE_SENTINEL 0x4C454E544C41424CULL
+#define UCRED_BORROW_NOOP_SENTINEL    0x4E4F4F504C41424CULL
+
 static int root_steal_ucred(audit_token_t *clientToken, uint64_t ucred, uint64_t *orgUcred)
 {
 	uint64_t kernproc = proc_find(0);
@@ -37,14 +49,27 @@ static int root_steal_ucred(audit_token_t *clientToken, uint64_t ucred, uint64_t
 
 	pid_t pid = audit_token_to_pid(*clientToken);
 	uint64_t proc = proc_find(pid);
+	if (!proc) return -1;
 
-	*orgUcred = proc_ucred(proc);
+	uint64_t oldUcred = proc_ucred(proc);
+	if (ucred_content_is_hashed()) {
+		if (orgUcred) *orgUcred = oldUcred;
+		if (proc_ucred_is_borrowed(pid, proc) && ucred != kern_ucred) {
+			return proc_ucred_return(pid, proc);
+		}
+		if (ucred == kern_ucred) {
+			return proc_ucred_borrow(pid, proc, kern_ucred, orgUcred);
+		}
+		return -1;
+	}
+
+	if (orgUcred) *orgUcred = oldUcred;
 	proc_ucred_update(proc, ucred);
 
 	if (!host_is_arm64e()) {
 		if (ucred == kern_ucred) {
 			// For some reason we need to borrow this from our process just for bind mount entitlement.
-			uint64_t our_label = kread_ptr(*orgUcred + koffsetof(ucred, label));
+			uint64_t our_label = kread_ptr(oldUcred + koffsetof(ucred, label));
 			uint64_t our_slot = mac_label_get(our_label, 0);
 			mac_label_set(kread_ptr(kern_ucred + koffsetof(ucred, label)), 0, our_slot);
 		}
@@ -69,10 +94,31 @@ static int root_set_mac_label(audit_token_t *clientToken, uint64_t slot, uint64_
 
 	uint64_t label = kread_ptr(ucred + koffsetof(ucred, label));
 
-	*orgLabel = mac_label_get(label, slot);
-	mac_label_set(label, slot, newLabel);
+	if (!ucred_content_is_hashed()) {
+		if (orgLabel) *orgLabel = mac_label_get(label, slot);
+		mac_label_set(label, slot, newLabel);
+		return 0;
+	}
 
-	return 0;
+	if (newLabel == UCRED_BORROW_NOOP_SENTINEL) {
+		return 0;
+	}
+	if (newLabel == UCRED_BORROW_RESTORE_SENTINEL) {
+		return proc_ucred_return(pid, proc);
+	}
+	if (slot == 1 && newLabel == (uint64_t)-1) {
+		if (proc_ucred_is_borrowed(pid, proc)) {
+			if (orgLabel) *orgLabel = UCRED_BORROW_NOOP_SENTINEL;
+			return 0;
+		}
+		int r = proc_ucred_borrow(pid, proc, proc_ucred(proc_self()), NULL);
+		if (r == 0) {
+			if (orgLabel) *orgLabel = UCRED_BORROW_RESTORE_SENTINEL;
+			return 0;
+		}
+		return -1;
+	}
+	return -1;
 }
 
 static int root_trustcache_info(xpc_object_t *infoOut)

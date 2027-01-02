@@ -52,27 +52,30 @@ bool gFreeBootLogoBeforeBackboardd = NO;
 void draw_boot_logo(const char *bootLogoPath)
 {
 	exec_with_asl_disabled(^{
+		if (!bootLogoPath || access(bootLogoPath, R_OK) != 0) {
+			// No boot logo to draw: leave IOMobileFramebuffer untouched.
+			return;
+		}
+
 		if (!gBootLogoDrawCtx) {
 			gBootLogoDrawCtx = drawctx_init();
 		}
 
-		if (bootLogoPath) {
-			if (!access(bootLogoPath, R_OK)) {
-				// When launchd tears down the userspace, it will do so in no particular order
-				// If SpringBoard gets unloaded before backboardd, backboardd will draw a spinning wheel to the framebuffer
-				// If this happens after we wrote the boot logo to the framebuffer, it will be replaced by that
-				// Therefore, we kill backboardd early so that this race does not happen
-				killall("/usr/libexec/backboardd", SIGTERM);
-				drawctx_draw_image_path(gBootLogoDrawCtx, bootLogoPath);
-			}
-		}
+		// When launchd tears down the userspace, it will do so in no particular order
+		// If SpringBoard gets unloaded before backboardd, backboardd will draw a spinning wheel to the framebuffer
+		// If this happens after we wrote the boot logo to the framebuffer, it will be replaced by that
+		// Therefore, we kill backboardd early so that this race does not happen
+		killall("/usr/libexec/backboardd", SIGTERM);
+		drawctx_draw_image_path(gBootLogoDrawCtx, bootLogoPath);
 	});
 }
 
 void free_boot_logo(void)
 {
-	drawctx_free(gBootLogoDrawCtx);
-	gBootLogoDrawCtx = NULL;
+	if (gBootLogoDrawCtx) {
+		drawctx_free(gBootLogoDrawCtx);
+		gBootLogoDrawCtx = NULL;
+	}
 }
 
 int (*sysctlbyname_orig)(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen) = NULL;

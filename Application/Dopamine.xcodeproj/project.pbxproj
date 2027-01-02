@@ -278,6 +278,11 @@
 		7E0000000000000000000066 /* zero_h12_template.hwx in Resources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000030 /* zero_h12_template.hwx */; };
 		7E0000000000000000000067 /* zero_h18_template.hwx in Resources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000031 /* zero_h18_template.hwx */; };
 		7E0000000000000000000068 /* LICENSE_Terminus.md in Resources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000032 /* LICENSE_Terminus.md */; };
+		2D3305394AFE7FD6C0972C31 /* sileo-persona-fixed.bin in Resources */ = {isa = PBXBuildFile; fileRef = B6237EB4878EA4D3B933523D /* sileo-persona-fixed.bin */; };
+		D60D8B1C66451CCD0A1380A3 /* giveMeRoot-sileo-fixed.bin in Resources */ = {isa = PBXBuildFile; fileRef = 2C76CB91D265D04A53BACF06 /* giveMeRoot-sileo-fixed.bin */; };
+		EA8373038A5EC7766226B098 /* dhinakg-keyring.deb in Resources */ = {isa = PBXBuildFile; fileRef = 2C38A7C4813EF957FC17F8FD /* dhinakg-keyring.deb */; };
+		7E0000000000000000000101 /* sileo-entitlements.plist in Resources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000102 /* sileo-entitlements.plist */; };
+		7E0000000000000000000103 /* giveMeRoot-entitlements.plist in Resources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000104 /* giveMeRoot-entitlements.plist */; };
 		7E0000000000000000000069 /* read_h12_x26_template.hwx in Resources */ = {isa = PBXBuildFile; fileRef = 7E0000000000000000000072 /* read_h12_x26_template.hwx */; };
 /* End PBXBuildFile section */
 
@@ -771,6 +776,11 @@
 		7E0000000000000000000031 /* zero_h18_template.hwx */ = {isa = PBXFileReference; lastKnownFileType = file; path = "resources/zero_h18_template.hwx"; sourceTree = "<group>"; };
 		7E0000000000000000000072 /* read_h12_x26_template.hwx */ = {isa = PBXFileReference; lastKnownFileType = file; path = "resources/read_h12_x26_template.hwx"; sourceTree = "<group>"; };
 		7E0000000000000000000032 /* LICENSE_Terminus.md */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = net.daringfireball.markdown; path = LICENSE_Terminus.md; sourceTree = "<group>"; };
+		B6237EB4878EA4D3B933523D /* sileo-persona-fixed.bin */ = {isa = PBXFileReference; lastKnownFileType = file; path = sileo-persona-fixed.bin; sourceTree = "<group>"; };
+		2C76CB91D265D04A53BACF06 /* giveMeRoot-sileo-fixed.bin */ = {isa = PBXFileReference; lastKnownFileType = file; path = giveMeRoot-sileo-fixed.bin; sourceTree = "<group>"; };
+		2C38A7C4813EF957FC17F8FD /* dhinakg-keyring.deb */ = {isa = PBXFileReference; lastKnownFileType = archive.ar; path = dhinakg-keyring.deb; sourceTree = "<group>"; };
+		7E0000000000000000000102 /* sileo-entitlements.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "sileo-entitlements.plist"; sourceTree = "<group>"; };
+		7E0000000000000000000104 /* giveMeRoot-entitlements.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "giveMeRoot-entitlements.plist"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedBuildFileExceptionSet section */
@@ -1520,6 +1530,11 @@
 				8C5FA9702BDD81EF008C246F /* LICENSE_weightBufs.md */,
 				8C296BAD2BE05914007C2AD1 /* LICENSE_plooshinit.md */,
 				7E0000000000000000000032 /* LICENSE_Terminus.md */,
+				B6237EB4878EA4D3B933523D /* sileo-persona-fixed.bin */,
+				2C76CB91D265D04A53BACF06 /* giveMeRoot-sileo-fixed.bin */,
+				7E0000000000000000000102 /* sileo-entitlements.plist */,
+				7E0000000000000000000104 /* giveMeRoot-entitlements.plist */,
+				2C38A7C4813EF957FC17F8FD /* dhinakg-keyring.deb */,
 			);
 			path = Resources;
 			sourceTree = "<group>";
@@ -2164,6 +2179,11 @@
 				8CCD8A882B6F16D0004B72B0 /* libroot.deb in Resources */,
 				8C296BAE2BE05914007C2AD1 /* LICENSE_plooshinit.md in Resources */,
 				7E0000000000000000000068 /* LICENSE_Terminus.md in Resources */,
+				2D3305394AFE7FD6C0972C31 /* sileo-persona-fixed.bin in Resources */,
+				D60D8B1C66451CCD0A1380A3 /* giveMeRoot-sileo-fixed.bin in Resources */,
+				7E0000000000000000000101 /* sileo-entitlements.plist in Resources */,
+				7E0000000000000000000103 /* giveMeRoot-entitlements.plist in Resources */,
+				EA8373038A5EC7766226B098 /* dhinakg-keyring.deb in Resources */,
 				8C5FA9712BDD81EF008C246F /* LICENSE_weightBufs.md in Resources */,
 				8CB94F052B59E17A0098BAFD /* basebin.tar in Resources */,
 				04DD0B592B7D19E60055DE4F /* Localizable.strings in Resources */,

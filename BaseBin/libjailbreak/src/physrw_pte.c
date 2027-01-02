@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include <mach/mach.h>
 #include <sys/sysctl.h>
+#include <stdio.h>
 
 void *gAsid = NULL;
 static pthread_mutex_t gLock;
@@ -149,7 +150,7 @@ int physrw_pte_physaccess_mapped(uint64_t pa, uint64_t size, kernel_map_accessor
 
 int physrw_pte_handoff(pid_t pid, uint64_t *asidPtr)
 {
-	if (!pid) return -1;
+	if (!pid || !asidPtr) return -1;
 
 	uint64_t proc = proc_find(pid);
 	if (!proc) return -2;
@@ -168,14 +169,34 @@ int physrw_pte_handoff(pid_t pid, uint64_t *asidPtr)
 		uint64_t ttep = kread64(pmap + koffsetof(pmap, ttep));
 
 		// Allocate magic page table to our process at last possible location
+		fprintf(stderr, "[physrw_pte] expand begin pmap=0x%llx va=0x%llx\n",
+		        pmap, (uint64_t)MAGIC_PT_ADDRESS);
+		fflush(stderr);
 		int exp_r = pmap_expand_range(pmap, MAGIC_PT_ADDRESS, L2_BLOCK_SIZE);
+		fprintf(stderr, "[physrw_pte] expand end result=%d\n", exp_r);
+		fflush(stderr);
 		if (exp_r != 0) { ret = -6; break; }
 
 		// Map in the magic page table at MAGIC_PT_ADDRESS
 		uint64_t leafLevel = PMAP_TT_L2_LEVEL;
-		uint64_t magicPT = vtophys_lvl(ttep, MAGIC_PT_ADDRESS, &leafLevel, NULL);
-		if (!magicPT) { ret = -7; break; }
-		physwrite64(magicPT, magicPT | PERM_TO_PTE(PERM_KRW_URW) | PTE_NON_GLOBAL | PTE_OUTER_SHAREABLE | PTE_LEVEL3_ENTRY);
+		uint64_t l2EntryPA = 0;
+		uint64_t magicPT = vtophys_lvl(ttep, MAGIC_PT_ADDRESS, &leafLevel, &l2EntryPA);
+		uint64_t l2Entry = l2EntryPA ? physread64(l2EntryPA) : 0;
+		fprintf(stderr, "[physrw_pte] walk end level=%llu table=0x%llx l2=0x%llx\n",
+		        leafLevel, magicPT, l2Entry);
+		fflush(stderr);
+		if (!magicPT || leafLevel != PMAP_TT_L2_LEVEL ||
+		    (l2Entry & 3) != (ARM_TTE_VALID | ARM_TTE_TYPE_TABLE) ||
+		    (l2Entry & ARM_TTE_TABLE_MASK) != magicPT) { ret = -7; break; }
+		fprintf(stderr, "[physrw_pte] self-map begin leaf=0x%llx table=0x%llx\n",
+		        magicPT, magicPT & ~vm_real_kernel_page_mask);
+		fflush(stderr);
+		if (physwrite64(magicPT, magicPT | PERM_TO_PTE(PERM_KRW_URW) | PTE_NON_GLOBAL | PTE_OUTER_SHAREABLE | PTE_LEVEL3_ENTRY) != 0) {
+			ret = -10;
+			break;
+		}
+		fprintf(stderr, "[physrw_pte] self-map end\n");
+		fflush(stderr);
 
 		// Map in the pmap at MAGIC_PT_ADDRESS+vm_real_kernel_page_size
 		uint64_t asid = pmap + (koffsetof(pmap, sw_asid) ?: koffsetof(pmap, asid));
@@ -183,7 +204,14 @@ int physrw_pte_handoff(pid_t pid, uint64_t *asidPtr)
 		uint64_t asid_page_pa = kvtophys(asid_page);
 		uint64_t asid_pageoff = asid & vm_real_kernel_page_mask;
 		*asidPtr = (uint64_t)(MAGIC_PT_ADDRESS + vm_real_kernel_page_size + asid_pageoff);
-		physwrite64(magicPT+8, asid_page_pa | PERM_TO_PTE(PERM_KRW_URW) | PTE_NON_GLOBAL | PTE_OUTER_SHAREABLE | PTE_LEVEL3_ENTRY);
+		fprintf(stderr, "[physrw_pte] asid-map begin page=0x%llx\n", asid_page_pa);
+		fflush(stderr);
+		if (physwrite64(magicPT+8, asid_page_pa | PERM_TO_PTE(PERM_KRW_URW) | PTE_NON_GLOBAL | PTE_OUTER_SHAREABLE | PTE_LEVEL3_ENTRY) != 0) {
+			ret = -11;
+			break;
+		}
+		fprintf(stderr, "[physrw_pte] asid-map end\n");
+		fflush(stderr);
 
 		if (getpid() == pid) {
 			flush_tlb();
@@ -199,7 +227,12 @@ int libjailbreak_physrw_pte_init(bool receivedHandoff, uint64_t asidPtr)
 	if (pthread_mutex_init(&gLock, NULL) != 0) return -8;
 
 	if (!receivedHandoff) {
-		physrw_pte_handoff(getpid(), (uint64_t *)&gAsid);
+		int handoff_result = physrw_pte_handoff(getpid(), (uint64_t *)&gAsid);
+		if (handoff_result != 0) {
+			gAsid = NULL;
+			pthread_mutex_destroy(&gLock);
+			return handoff_result;
+		}
 	}
 	else {
 		gAsid = (void *)asidPtr;

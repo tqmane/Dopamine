@@ -328,12 +328,23 @@ int cs_allow_invalid(uint64_t proc, bool emulateFully)
 						proc_csflags_clear(proc, CS_KILL | CS_HARD);
 						proc_csflags_set(proc, CS_DEBUGGED);
 
+						// The two raw structure writes below use field layouts
+						// taken from older kernels: a byte in struct task and
+						// two bits of the vm_map flags word. They are not yet
+						// checked against xnu-13432 (iOS 27). On 27.2 every
+						// app that went through this path died at launch with
+						// mmap failing (errno 12), so they stay off there
+						// until the layout is confirmed.
+						bool rawLayoutKnown = true;
+						if (__builtin_available(iOS 27.0, *)) rawLayoutKnown = false;
+						if (rawLayoutKnown) {
 						task_set_memory_ownership_transfer(task, true);
 						vm_map_flags flags = { 0 };
 						kreadbuf(vm_map + koffsetof(vm_map, flags), &flags, sizeof(flags));
 						flags.switch_protect = false;
 						flags.cs_debugged = true;
 						kwritebuf(vm_map + koffsetof(vm_map, flags), &flags, sizeof(flags));
+						}
 					}
 					// For pmap_cs (arm64e) devices, this is enough to get unsigned code to run
 					pmap_cs_allow_invalid(pmap);

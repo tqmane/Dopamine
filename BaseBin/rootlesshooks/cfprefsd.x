@@ -1,5 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <substrate.h>
+#include <unistd.h>
 
 BOOL preferencePlistNeedsRedirection(NSString *plistPath)
 {
@@ -60,6 +61,7 @@ BOOL preferencePlistNeedsRedirection(NSString *plistPath)
 
 void cfprefsdInit(void)
 {
+	if (!access("/var/jb/basebin/.no_cfprefs_hook", F_OK)) return;
 	MSImageRef coreFoundationImage = MSGetImageByName("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation");
 	if (coreFoundationImage) {
 		%init(_CFPrefsGetPathForTriplet = MSFindSymbol(coreFoundationImage, "__CFPrefsGetPathForTriplet"));

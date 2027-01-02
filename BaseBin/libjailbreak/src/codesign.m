@@ -1,6 +1,8 @@
 #include <Foundation/Foundation.h>
 #include <Security/Security.h>
 #include <TargetConditionals.h>
+#include <libkern/OSByteOrder.h>
+#include <string.h>
 #import "libjailbreak.h"
 
 #ifdef __cplusplus
@@ -91,7 +93,30 @@ extern const CFStringRef kSecCodeInfoResourceDirectory; /* Internal */
 }
 #endif
 
-int resign_file(NSString *filePath, NSString *identifier, bool preserveMetadata)
+static NSData *codesign_entitlements_blob(NSDictionary *entitlements)
+{
+	NSError *error = nil;
+	NSData *xmlData = [NSPropertyListSerialization dataWithPropertyList:entitlements
+	                                                              format:NSPropertyListXMLFormat_v1_0
+	                                                             options:0
+	                                                               error:&error];
+	if (!xmlData) {
+		NSLog(@"Failed to encode entitlements: %@", error);
+		return nil;
+	}
+
+	NSMutableData *blob = [NSMutableData dataWithLength:xmlData.length + 8];
+	if (!blob) return nil;
+	uint32_t header[2] = {
+		OSSwapHostToBigInt32(0xFADE7171),
+		OSSwapHostToBigInt32((uint32_t)(xmlData.length + 8)),
+	};
+	memcpy(blob.mutableBytes, header, sizeof(header));
+	memcpy((uint8_t *)blob.mutableBytes + 8, xmlData.bytes, xmlData.length);
+	return blob;
+}
+
+int resign_file_with_entitlements(NSString *filePath, NSString *identifier, NSDictionary *entitlements, bool preserveMetadata)
 {
 	OSStatus status = 0;
 	int retval = 200;
@@ -101,11 +126,21 @@ int resign_file(NSString *filePath, NSString *identifier, bool preserveMetadata)
 	NSMutableDictionary* parameters = [[NSMutableDictionary alloc] init];
 	parameters[(__bridge NSString*)kSecCodeSignerIdentity] = (__bridge id)identity;
 	if (preserveMetadata) {
-		parameters[(__bridge NSString*)kSecCodeSignerPreserveMetadata] = @(kSecCSPreserveIdentifier | kSecCSPreserveRequirements | kSecCSPreserveEntitlements | kSecCSPreserveResourceRules);
+		uint64_t preserveFlags = kSecCSPreserveIdentifier | kSecCSPreserveRequirements | kSecCSPreserveResourceRules;
+		if (!entitlements) {
+			preserveFlags |= kSecCSPreserveEntitlements;
+		}
+		parameters[(__bridge NSString*)kSecCodeSignerPreserveMetadata] = @(preserveFlags);
 	}
 
 	if (identifier) {
 		parameters[(__bridge NSString *)kSecCodeSignerIdentifier] = identifier;
+	}
+
+	if (entitlements) {
+		NSData *blob = codesign_entitlements_blob(entitlements);
+		if (!blob) return 204;
+		parameters[(__bridge NSString *)kSecCodeSignerEntitlements] = blob;
 	}
 
 	SecCodeSignerRef signerRef;
@@ -142,4 +177,9 @@ int resign_file(NSString *filePath, NSString *identifier, bool preserveMetadata)
 	}
 
 	return retval;
+}
+
+int resign_file(NSString *filePath, NSString *identifier, bool preserveMetadata)
+{
+	return resign_file_with_entitlements(filePath, identifier, nil, preserveMetadata);
 }

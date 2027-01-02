@@ -537,3 +537,14 @@ int jbclient_dopamine_drop_root(void)
 	}
 	return -1;
 }
+
+void jb_oneshot_fix_setuid_now(pid_t pid)
+{
+	xpc_object_t xargs = xpc_dictionary_create_empty();
+	xpc_dictionary_set_uint64(xargs, "pid", (uint64_t)pid);
+	xpc_object_t xreply = jbserver_xpc_send(JBS_DOMAIN_SYSTEMWIDE, JBS_SYSTEMWIDE_FIX_SETUID_NOW, xargs);
+	xpc_release(xargs);
+	if (xreply) {
+		xpc_release(xreply);
+	}
+}

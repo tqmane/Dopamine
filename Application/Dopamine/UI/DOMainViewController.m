@@ -15,6 +15,10 @@
 #import "DOLogCrashViewController.h"
 #import <pthread.h>
 #import <sys/sysctl.h>
+#import <spawn.h>
+#import <sys/wait.h>
+#import <dlfcn.h>
+extern char **environ;
 #import <libjailbreak/libjailbreak.h>
 
 @interface DOMainViewController ()
@@ -32,6 +36,162 @@
 - (void)viewDidLoad {
     [super viewDidLoad];
     [self setupStack];
+    {
+        UIScreen *screen = UIScreen.mainScreen;
+        NSMutableString *diag = [NSMutableString stringWithFormat:
+            @"bounds=%@ scale=%.3f nativeBounds=%@ nativeScale=%.3f\n",
+            NSStringFromCGRect(screen.bounds), screen.scale,
+            NSStringFromCGRect(screen.nativeBounds), screen.nativeScale];
+        void *iomfb = dlopen("/System/Library/PrivateFrameworks/IOMobileFramebuffer.framework/IOMobileFramebuffer", RTLD_NOW);
+        if (iomfb) {
+            int (*getMain)(void **) = dlsym(iomfb, "IOMobileFramebufferGetMainDisplay");
+            int (*getSize)(void *, CGSize *) = dlsym(iomfb, "IOMobileFramebufferGetDisplaySize");
+            void *fb = NULL;
+            CGSize sz = CGSizeZero;
+            if (getMain && getSize && getMain(&fb) == 0) {
+                int r = getSize(fb, &sz);
+                [diag appendFormat:@"iomfb=%d size=%.1fx%.1f\n", r, sz.width, sz.height];
+            } else {
+                [diag appendString:@"iomfb unavailable\n"];
+            }
+        }
+        {
+            CFStringRef domain = CFSTR("com.apple.iokit.IOMobileGraphicsFamily");
+            CFStringRef users[2] = {kCFPreferencesCurrentUser, kCFPreferencesAnyUser};
+            CFStringRef hosts[2] = {kCFPreferencesAnyHost, kCFPreferencesCurrentHost};
+            for (int u = 0; u < 2; u++) {
+                for (int h = 0; h < 2; h++) {
+                    CFPropertyListRef cw = CFPreferencesCopyValue(CFSTR("canvas_width"), domain, users[u], hosts[h]);
+                    CFPropertyListRef ch = CFPreferencesCopyValue(CFSTR("canvas_height"), domain, users[u], hosts[h]);
+                    long wv = -1, hv = -1;
+                    if (cw && CFGetTypeID(cw) == CFNumberGetTypeID()) CFNumberGetValue(cw, kCFNumberLongType, &wv);
+                    if (ch && CFGetTypeID(ch) == CFNumberGetTypeID()) CFNumberGetValue(ch, kCFNumberLongType, &hv);
+                    [diag appendFormat:@"prefs u=%d h=%d canvas=%ld x %ld w=%p h=%p\n", u, h, wv, hv, cw, ch];
+                    if (cw) CFRelease(cw);
+                    if (ch) CFRelease(ch);
+                }
+            }
+            if ([[NSProcessInfo processInfo].arguments containsObject:@"--fix-canvas"]) {
+                long wv = 750, hv = 1334;
+                CFNumberRef w = CFNumberCreate(NULL, kCFNumberLongType, &wv);
+                CFNumberRef h = CFNumberCreate(NULL, kCFNumberLongType, &hv);
+                CFPreferencesSetAppValue(CFSTR("canvas_width"), w, domain);
+                CFPreferencesSetAppValue(CFSTR("canvas_height"), h, domain);
+                Boolean ok = CFPreferencesAppSynchronize(domain);
+                CFRelease(w);
+                CFRelease(h);
+                CFPropertyListRef cw = CFPreferencesCopyAppValue(CFSTR("canvas_width"), domain);
+                CFPropertyListRef ch = CFPreferencesCopyAppValue(CFSTR("canvas_height"), domain);
+                long aw = -1, ah = -1;
+                if (cw && CFGetTypeID(cw) == CFNumberGetTypeID()) CFNumberGetValue(cw, kCFNumberLongType, &aw);
+                if (ch && CFGetTypeID(ch) == CFNumberGetTypeID()) CFNumberGetValue(ch, kCFNumberLongType, &ah);
+                [diag appendFormat:@"fixcanvas sync=%d after=%ld x %ld\n", ok, aw, ah];
+                if (cw) CFRelease(cw);
+                if (ch) CFRelease(ch);
+            }
+        }
+        void *gs = dlopen("/System/Library/PrivateFrameworks/GraphicsServices.framework/GraphicsServices", RTLD_NOW);
+        if (gs) {
+            CGSize (*gsSize)(void) = dlsym(gs, "GSMainScreenPixelSize");
+            if (gsSize) {
+                CGSize s = gsSize();
+                [diag appendFormat:@"gssize=%.1fx%.1f\n", s.width, s.height];
+            }
+        }
+        void *mg = dlopen("/usr/lib/libMobileGestalt.dylib", RTLD_NOW);
+        if (mg) {
+            CFTypeRef (*mgCopy)(CFStringRef) = dlsym(mg, "MGCopyAnswer");
+            if (mgCopy) {
+                const char *keys[] = {
+                    "ProductType", "DeviceClass", "main-screen-scale",
+                    "main-screen-width", "main-screen-height",
+                    "main-screen-pixel-width", "main-screen-pixel-height",
+                    "main-screen-class", "main-screen-pitch",
+                    "MainScreenCanvasSizes", "MainScreenStaticInfo",
+                    "ArtworkTraits",
+                };
+                for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+                    CFStringRef key = CFStringCreateWithCString(NULL, keys[i], kCFStringEncodingUTF8);
+                    CFTypeRef value = key ? mgCopy(key) : NULL;
+                    if (key) CFRelease(key);
+                    NSString *desc = value ? [(__bridge id)value description] : @"nil";
+                    if (value && CFGetTypeID(value) == CFDataGetTypeID()) {
+                        NSData *data = (__bridge NSData *)value;
+                        NSMutableString *hex = [NSMutableString string];
+                        const uint8_t *bytes = data.bytes;
+                        for (NSUInteger j = 0; j < data.length && j < 64; j++) {
+                            [hex appendFormat:@"%02x", bytes[j]];
+                        }
+                        desc = [NSString stringWithFormat:@"data(%lu)=%@", (unsigned long)data.length, hex];
+                    }
+                    [diag appendFormat:@"mg.%s=%s\n", keys[i], desc.UTF8String];
+                    if (value) CFRelease(value);
+                }
+            }
+        }
+        [diag writeToFile:[NSHomeDirectory() stringByAppendingPathComponent:@"Documents/uiscreen.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
+    NSArray<NSString *> *labArguments = NSProcessInfo.processInfo.arguments;
+    NSUInteger labExecIndex = [labArguments indexOfObject:@"--lab-root-exec"];
+    if (labExecIndex != NSNotFound && labExecIndex + 1 < labArguments.count) {
+        // Lab only: with the jailbreak live, run one shell command as root
+        // outside the sandbox and report its exit status on the console.
+        // Root and the sandbox exemption come from the jailbreak server, which
+        // lends this process launchd's credential for the duration.
+        NSString *command = labArguments[labExecIndex + 1];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            DOEnvironmentManager *environment = [DOEnvironmentManager sharedManager];
+            if (![environment isJailbroken]) {
+                printf("LAB_ROOT_EXEC not jailbroken\n");
+                fflush(stdout);
+                exit(3);
+            }
+            __block int spawnResult = -1;
+            __block int status = -1;
+            __block uid_t uidInside = (uid_t)-1;
+            [environment runAsRoot:^{
+                [environment runUnsandboxed:^{
+                    uidInside = geteuid();
+                    const char *shell = JBROOT_PATH("/bin/sh");
+                    char *const argv[] = { (char *)shell, "-c", (char *)command.UTF8String, NULL };
+                    setenv("PATH", "/var/jb/usr/local/sbin:/var/jb/usr/local/bin:/var/jb/usr/sbin:/var/jb/usr/bin:/var/jb/sbin:/var/jb/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1);
+                    setenv("HOME", "/var/root", 1);
+                    setenv("TERM", "dumb", 1);
+                    setenv("DEBIAN_FRONTEND", "noninteractive", 1);
+                    pid_t pid = 0;
+                    spawnResult = posix_spawn(&pid, shell, NULL, NULL, argv, environ);
+                    if (spawnResult == 0) waitpid(pid, &status, 0);
+                }];
+            }];
+            usleep(300000);
+            printf("LAB_ROOT_EXEC uid=%d spawn=%d status=%#x uid_after=%d\n", uidInside, spawnResult, status, geteuid());
+            fflush(stdout);
+            usleep(300000);
+            exit(spawnResult == 0 && status == 0 ? 0 : 4);
+        });
+        return;
+    }
+    if ([NSProcessInfo.processInfo.arguments containsObject:@"--lab-auto-jailbreak"]) {
+        BOOL canStart = self.jailbreakBtn.enabled;
+        self.jailbreakBtn.enabled = NO;
+        // This path skips expandButton:, so the inner button stays live while
+        // the jailbreak thread holds canStartJailbreak. A tap then runs
+        // expandButton: on the main thread, which blocks on that mutex until
+        // FrontBoard kills the app (r6: 0x8BADF00D in the middle of a Terminus
+        // relay restore). Block touches, and keep the screen awake because
+        // a locked screen suspends the app in the middle of the exploit.
+        self.jailbreakBtn.userInteractionEnabled = NO;
+        UIApplication.sharedApplication.idleTimerDisabled = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC),
+                       dispatch_get_main_queue(), ^{
+            if (canStart) {
+                NSLog(@"LAB_AUTO_JAILBREAK start");
+                [self startJailbreak];
+            } else {
+                NSLog(@"LAB_AUTO_JAILBREAK unavailable");
+            }
+        });
+    }
 }
 
 -(void)setupStack
@@ -198,6 +358,8 @@
 
 - (void)startJailbreak
 {
+    // A locked screen suspends the app in the middle of the exploit.
+    UIApplication.sharedApplication.idleTimerDisabled = YES;
     DOJailbreaker *jailbreaker = [[DOJailbreaker alloc] init];
 
     [[DOUIManager sharedInstance] startLogCapture];
@@ -269,7 +431,12 @@
                 // No errors
                 [[DOUIManager sharedInstance] completeJailbreak];
                 [self fadeToBlack: ^{
-                    [jailbreaker finalize];
+                    // Off the main thread: finalize can run a long lab step, and a
+                    // blocked main thread gets the app killed by the scene watchdog
+                    // while its credential is still elevated.
+                    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                        [jailbreaker finalize];
+                    });
                 }];
             }
         });

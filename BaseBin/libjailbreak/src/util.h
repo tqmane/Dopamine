@@ -53,6 +53,10 @@ uint64_t proc_get_vnode_for_fd(uint64_t proc, int fd);
 int fd_attach_signature(int fd, fsignatures_t *signature);
 void proc_ucred_update(uint64_t proc, uint64_t newUcred);
 int proc_ucred_update_content(uint64_t proc, const char *procPath, uid_t uid, gid_t gid, uid_t ruid, gid_t rgid, gid_t groups[NGROUPS_MAX]);
+bool ucred_content_is_hashed(void);
+bool proc_ucred_is_borrowed(pid_t pid, uint64_t proc);
+int proc_ucred_borrow(pid_t pid, uint64_t proc, uint64_t newUcred, uint64_t *orgUcred);
+int proc_ucred_return(pid_t pid, uint64_t proc);
 
 uint64_t vm_page_for_pnum(uint64_t pnum);
 uint64_t vm_page_for_pai(uint64_t pai);

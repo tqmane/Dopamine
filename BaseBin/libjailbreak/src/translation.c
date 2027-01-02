@@ -13,6 +13,9 @@ uint64_t sptm_phystokv(uint64_t pa)
 {
 	uint64_t papt_table = kread_ptr(ksymbol(libsptm_papt_ranges));
 	uint64_t papt_table_n = kread32(kread64(ksymbol(libsptm_n_papt_ranges)));
+	if (papt_table_n == 0 || papt_table_n > 64) {
+		return 0;
+	}
 
 	struct sptm_papt_entry {
 		uint64_t paddr_start;
@@ -20,7 +23,9 @@ uint64_t sptm_phystokv(uint64_t pa)
 		uint64_t num_mappings;
 	} sptm_papt_table[papt_table_n];
 
-	kreadbuf(papt_table, &sptm_papt_table[0], sizeof(sptm_papt_table));
+	if (kreadbuf(papt_table, &sptm_papt_table[0], sizeof(sptm_papt_table)) != 0) {
+		return 0;
+	}
 
 	for (uint64_t i = 0; i < papt_table_n; i++) {
 		struct sptm_papt_entry *curEntry = &sptm_papt_table[i];
