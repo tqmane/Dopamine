@@ -3,14 +3,26 @@
 #import <libroot.h>
 #import <libproc.h>
 #import <xpc/xpc.h>
+#include <string.h>
+
+static BOOL path_has_prefix(const char *path, const char *prefix)
+{
+	return path && prefix && strncmp(path, prefix, strlen(prefix)) == 0;
+}
+
+static BOOL registrationHelperPath(const char *path)
+{
+	return path_has_prefix(path, "/private/preboot/") ||
+		path_has_prefix(path, "/private/var/containers/Bundle/Application/") ||
+		path_has_prefix(path, "/var/containers/Bundle/Application/");
+}
 
 static BOOL uicacheProcessForAuditToken(audit_token_t *token)
 {
 	if (!token) return NO;
 	char path[PATH_MAX];
 	if (proc_pidpath_audittoken(token, path, sizeof(path)) < 1) return NO;
-	const char *uicachePath = JBROOT_PATH_CSTRING("/usr/bin/uicache");
-	return uicachePath && strcmp(path, uicachePath) == 0;
+	return registrationHelperPath(path);
 }
 
 static id (*orig_LSCopyEntitlementValueForAuditToken)(audit_token_t *token, CFStringRef entitlement);

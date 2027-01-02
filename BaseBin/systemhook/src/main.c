@@ -37,6 +37,12 @@ static int load_executable_path(void)
 	return -1;
 }
 
+static bool process_has_ls_application_workspace(void)
+{
+	void *(*objc_getClassFn)(const char *) = dlsym(RTLD_DEFAULT, "objc_getClass");
+	return objc_getClassFn && objc_getClassFn("LSApplicationWorkspace") != NULL;
+}
+
 static char *JB_SandboxExtensions = NULL;
 
 void consume_tokenized_sandbox_extensions(char *sandboxExtensions)
@@ -453,7 +459,7 @@ __attribute__((constructor)) static void initializer(void)
 		if (!strcmp(gExecutablePath, "/usr/sbin/cfprefsd") ||
 			!strcmp(gExecutablePath, "/System/Library/CoreServices/SpringBoard.app/SpringBoard") ||
 			!strcmp(gExecutablePath, "/usr/libexec/lsd") ||
-			!strcmp(gExecutablePath, JBROOT_PATH("/usr/bin/uicache"))) {
+			process_has_ls_application_workspace()) {
 			dlopen(JBROOT_PATH("/basebin/rootlesshooks.dylib"), RTLD_NOW);
 		}
 		else if (!strcmp(gExecutablePath, "/usr/libexec/watchdogd")) {
